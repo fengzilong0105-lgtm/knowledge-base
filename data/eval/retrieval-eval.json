@@ -1,0 +1,17 @@
+{
+  "cases": [
+    {
+      "id": "sample-doc-keyword",
+      "query": "知识库 导入",
+      "expected_keywords": ["导入", "知识"],
+      "min_hits": 1
+    },
+    {
+      "id": "sample-source-filter-example",
+      "query": "README 启动",
+      "expected_keywords": ["启动", "README"],
+      "expected_source_ids": [],
+      "min_hits": 1
+    }
+  ]
+}
