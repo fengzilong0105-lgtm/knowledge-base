@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 import logging
+import re
+from collections.abc import Iterator
 
 from fastapi import HTTPException
 from kb_shared.config import get_settings
@@ -29,9 +32,11 @@ from app.services.policy import (
     apply_search_policy,
     list_readable_project_ids,
 )
-from app.services.retrieval import retrieve_evidence
+from app.db.session import SessionLocal
 from app.services import audit_service
 from kb_shared.enums import AuditAction, AuditResourceType, ProjectRole, WorkspaceRole
+
+from app.services.retrieval import retrieve_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +162,34 @@ ADVICE_SYSTEM_PROMPT = """你是一名严谨的知识库顾问。你只能基于
 5. 只输出 JSON，不要 Markdown 代码块，不要额外解释。
 6. JSON 总长度控制在 2000 字符以内；rationale 最多 3 条，action_items 最多 4 条，quote 摘录尽量短。"""
 
+ADVICE_STREAM_MARKDOWN_PROMPT = """你是一名严谨的知识库顾问。你只能基于用户提供的证据片段回答问题，不得编造知识库中不存在的事实。
+
+请直接输出 Markdown 格式建议报告（不要用 ``` 代码块包裹），必须包含以下章节：
+
+# 知识库建议报告
+
+## 核心结论
+
+## 摘要
+
+## 依据
+
+## 行动项
+
+## 风险
+
+## 证据引用
+
+规则：
+1. conclusion、summary、rationale 必须全部来自证据，证据不足时在结论中明确说明。
+2. 证据引用必须使用用户消息里的 [E1]、[E2] 等编号。
+3. 行动项要可执行；风险要具体；没有风险时在「风险」章节写 _未识别到显著风险_。
+4. 全文使用中文，不要输出英文。
+5. 不要输出思考过程、推理说明或任何报告正文以外的文字；第一行必须是「# 知识库建议报告」。
+6. 只输出 Markdown，不要 JSON，不要额外解释。"""
+
+REPORT_START_MARKERS = ("# 知识库建议报告", "## 核心结论")
+
 
 def _format_evidence_block(hits: list[SearchHit], *, max_chars: int = 600) -> str:
     blocks: list[str] = []
@@ -180,8 +213,20 @@ def _format_evidence_block(hits: list[SearchHit], *, max_chars: int = 600) -> st
     return "\n\n".join(blocks)
 
 
-def _build_user_prompt(query: str, hits: list[SearchHit]) -> str:
+def _build_user_prompt(query: str, hits: list[SearchHit], *, stream: bool = False) -> str:
+    output_hint = (
+        "请基于以上证据生成 Markdown 建议报告，第一行必须是「# 知识库建议报告」。"
+        if stream
+        else "请基于以上证据生成结构化建议 JSON。"
+    )
     if not hits:
+        if stream:
+            return (
+                f"用户问题：{query}\n\n"
+                "当前知识库未检索到相关证据。请输出 Markdown 报告，在「核心结论」和「摘要」中说明证据不足，"
+                "「依据」说明需要补充哪些资料，「行动项」给出补充知识库的建议。"
+                "第一行必须是「# 知识库建议报告」。"
+            )
         return (
             f"用户问题：{query}\n\n"
             "当前知识库未检索到相关证据。请输出 JSON，在 conclusion 和 summary 中说明证据不足，"
@@ -193,7 +238,7 @@ def _build_user_prompt(query: str, hits: list[SearchHit]) -> str:
         f"用户问题：{query}\n\n"
         f"可用证据（共 {len(hits)} 条）：\n\n"
         f"{evidence_block}\n\n"
-        "请基于以上证据生成结构化建议 JSON。"
+        f"{output_hint}"
     )
 
 
@@ -370,6 +415,306 @@ def _generate_structured(
     return degraded_structured, max_attempts, True
 
 
+def _format_sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _strip_report_preamble(text: str) -> str:
+    for marker in REPORT_START_MARKERS:
+        idx = text.find(marker)
+        if idx >= 0:
+            return text[idx:].lstrip()
+    return text.strip()
+
+
+class _AdviceStreamFilter:
+    """Drop model preamble/thinking until the report heading appears."""
+
+    _MAX_HOLD = 512
+
+    def __init__(self) -> None:
+        self._hold = ""
+        self._started = False
+        self._clean = ""
+
+    def feed(self, delta: str) -> str:
+        if self._started:
+            self._clean += delta
+            return delta
+
+        self._hold += delta
+        for marker in REPORT_START_MARKERS:
+            idx = self._hold.find(marker)
+            if idx >= 0:
+                self._started = True
+                chunk = self._hold[idx:]
+                self._hold = ""
+                self._clean = chunk
+                return chunk
+
+        if len(self._hold) > self._MAX_HOLD:
+            self._hold = self._hold[-self._MAX_HOLD :]
+        return ""
+
+    @property
+    def cleaned(self) -> str:
+        if self._clean:
+            return self._clean.strip()
+        return _strip_report_preamble(self._hold)
+
+
+def _split_markdown_sections(markdown: str) -> dict[str, str]:
+    sections: dict[str, str] = {}
+    current_key = ""
+    current_lines: list[str] = []
+    for line in markdown.splitlines():
+        if line.startswith("## "):
+            if current_key:
+                sections[current_key] = "\n".join(current_lines).strip()
+            current_key = line[3:].strip()
+            current_lines = []
+        elif current_key:
+            current_lines.append(line)
+    if current_key:
+        sections[current_key] = "\n".join(current_lines).strip()
+    return sections
+
+
+def _parse_numbered_lines(text: str) -> list[str]:
+    items: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("_"):
+            continue
+        matched = re.match(r"^\d+\.\s*(.+)$", stripped)
+        if matched:
+            items.append(matched.group(1).strip())
+    return items
+
+
+def _parse_evidence_citations(section_text: str) -> list[EvidenceCitation]:
+    citations: list[EvidenceCitation] = []
+    blocks = re.split(r"###\s*\[E(\d+)\]", section_text)
+    if len(blocks) <= 1:
+        return citations
+
+    index = 1
+    while index < len(blocks) - 1:
+        evidence_index = int(blocks[index])
+        body = blocks[index + 1]
+        relevance_match = re.search(r"\*\*相关性\*\*：(.+)", body)
+        quote_match = re.search(r"\*\*摘录\*\*：>\s*(.+)", body)
+        relevance = relevance_match.group(1).strip() if relevance_match else "见报告正文"
+        quote = quote_match.group(1).strip() if quote_match else None
+        citations.append(
+            EvidenceCitation(
+                evidence_index=evidence_index,
+                quote=quote,
+                relevance=relevance,
+            )
+        )
+        index += 2
+    return citations
+
+
+def _markdown_to_structured(
+    markdown: str,
+    hits: list[SearchHit],
+) -> tuple[AdviceStructuredOutput, bool]:
+    cleaned = _strip_report_preamble(markdown.strip())
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+
+    sections = _split_markdown_sections(cleaned)
+    conclusion = sections.get("核心结论", "").strip() or "（未能解析结论）"
+    summary = sections.get("摘要", "").strip() or conclusion
+    rationale = _parse_numbered_lines(sections.get("依据", "")) or [summary]
+    evidence_citations = _parse_evidence_citations(sections.get("证据引用", ""))
+    if not evidence_citations and hits:
+        evidence_citations = [
+            EvidenceCitation(
+                evidence_index=1,
+                quote=None,
+                relevance="见报告正文中的证据引用章节",
+            )
+        ]
+
+    structured = AdviceStructuredOutput(
+        conclusion=conclusion,
+        summary=summary,
+        rationale=rationale,
+        action_items=[],
+        risks=[],
+        evidence_citations=evidence_citations,
+    )
+    return structured, False
+
+
+def _persist_advice_report(
+    db: Session,
+    ctx: AccessContext,
+    *,
+    payload: AdviceGenerateRequest,
+    effective_filters: SearchFilters,
+    hits: list[SearchHit],
+    markdown: str,
+    evidence: list[AdviceEvidenceItem],
+    metadata: AdviceReportMetadata,
+    structured: AdviceStructuredOutput,
+) -> AdviceReport:
+    project_id = _resolve_report_project_id(
+        db,
+        ctx,
+        payload_source_id=payload.source_id,
+        effective_filters=effective_filters,
+        hits=hits,
+    )
+    report = AdviceReport(
+        project_id=project_id,
+        created_by_user_id=None if ctx.auth_bypass else ctx.user_id,
+        visibility="private",
+        query=payload.query,
+        content=markdown,
+        evidence=[item.model_dump() for item in evidence],
+        report_metadata={
+            **metadata.model_dump(),
+            "structured": structured.model_dump(),
+            "source_id": payload.source_id,
+        },
+    )
+    db.add(report)
+    db.flush()
+    audit_service.log(
+        db,
+        ctx,
+        AuditAction.REPORT_CREATE,
+        AuditResourceType.REPORT,
+        resource_id=report.id,
+        detail={
+            "query": payload.query,
+            "project_id": project_id,
+            "evidence_count": len(evidence),
+        },
+    )
+    db.commit()
+    db.refresh(report)
+    return report
+
+
+def _stream_advice_events(
+    db: Session,
+    ctx: AccessContext,
+    payload: AdviceGenerateRequest,
+) -> Iterator[str]:
+    settings = get_settings()
+    evidence_limit = payload.evidence_limit or settings.advice_evidence_limit
+    user_filters = SearchFilters(source_id=payload.source_id) if payload.source_id is not None else SearchFilters()
+    effective_filters, deny_all = apply_search_policy(db, ctx, user_filters)
+
+    yield _format_sse("status", {"phase": "retrieving"})
+
+    hits, meta = retrieve_evidence(
+        db,
+        payload.query,
+        limit=evidence_limit,
+        filters=effective_filters,
+        use_rerank=payload.use_rerank,
+        use_hybrid=payload.use_hybrid,
+        use_dedup=payload.use_dedup,
+        deny_all=deny_all,
+    )
+    rerank_applied = meta["rerank_applied"]
+    evidence = _hits_to_evidence(hits)
+    yield _format_sse(
+        "evidence",
+        {
+            "evidence": [item.model_dump() for item in evidence],
+            "rerank_applied": rerank_applied,
+        },
+    )
+
+    yield _format_sse("status", {"phase": "generating"})
+
+    llm = get_llm_service()
+    messages = [
+        {"role": "system", "content": ADVICE_STREAM_MARKDOWN_PROMPT},
+        {"role": "user", "content": _build_user_prompt(payload.query, hits, stream=True)},
+    ]
+    token_budget = _advice_max_tokens(llm.model, settings.llm_max_tokens)
+
+    stream_filter = _AdviceStreamFilter()
+    for delta in llm.chat_stream(messages, max_tokens=token_budget):
+        visible = stream_filter.feed(delta)
+        if visible:
+            yield _format_sse("delta", {"content": visible})
+
+    markdown = stream_filter.cleaned
+    if not markdown:
+        raise LLMError("模型返回为空")
+
+    structured, degraded = _markdown_to_structured(markdown, hits)
+    cited_indices = {item.evidence_index for item in structured.evidence_citations}
+    evidence = _hits_to_evidence(hits, cited_indices)
+
+    metadata = AdviceReportMetadata(
+        llm_provider=llm.provider,
+        llm_model=llm.model,
+        rerank_applied=rerank_applied,
+        evidence_count=len(evidence),
+        generation_attempts=1,
+        degraded=degraded,
+        structured=structured,
+    )
+
+    report_id: int | None = None
+    created_at: str | None = None
+    if payload.save:
+        report = _persist_advice_report(
+            db,
+            ctx,
+            payload=payload,
+            effective_filters=effective_filters,
+            hits=hits,
+            markdown=markdown,
+            evidence=evidence,
+            metadata=metadata,
+            structured=structured,
+        )
+        report_id = report.id
+        created_at = report.created_at.isoformat() if report.created_at else None
+
+    response = AdviceReportResponse(
+        id=report_id,
+        query=payload.query,
+        content=markdown,
+        evidence=evidence,
+        report_metadata=metadata,
+        created_at=created_at,
+    )
+    yield _format_sse("done", response.model_dump())
+
+
+def iter_advice_stream(
+    ctx: AccessContext,
+    payload: AdviceGenerateRequest,
+) -> Iterator[str]:
+    db = SessionLocal()
+    try:
+        yield from _stream_advice_events(db, ctx, payload)
+    except LLMError as exc:
+        yield _format_sse("error", {"message": str(exc)})
+    except Exception as exc:
+        logger.exception("Advice stream failed")
+        yield _format_sse("error", {"message": str(exc)})
+    finally:
+        db.close()
+
+
 def _report_to_response(report: AdviceReport) -> AdviceReportResponse:
     metadata_raw = report.report_metadata or {}
     structured_data = metadata_raw.get("structured")
@@ -442,43 +787,17 @@ def generate_advice(
     report_id: int | None = None
     created_at: str | None = None
     if payload.save:
-        project_id = _resolve_report_project_id(
+        report = _persist_advice_report(
             db,
             ctx,
-            payload_source_id=payload.source_id,
+            payload=payload,
             effective_filters=effective_filters,
             hits=hits,
+            markdown=markdown,
+            evidence=evidence,
+            metadata=metadata,
+            structured=structured,
         )
-
-        report = AdviceReport(
-            project_id=project_id,
-            created_by_user_id=None if ctx.auth_bypass else ctx.user_id,
-            visibility="private",
-            query=payload.query,
-            content=markdown,
-            evidence=[item.model_dump() for item in evidence],
-            report_metadata={
-                **metadata.model_dump(),
-                "structured": structured.model_dump(),
-                "source_id": payload.source_id,
-            },
-        )
-        db.add(report)
-        db.flush()
-        audit_service.log(
-            db,
-            ctx,
-            AuditAction.REPORT_CREATE,
-            AuditResourceType.REPORT,
-            resource_id=report.id,
-            detail={
-                "query": payload.query,
-                "project_id": project_id,
-                "evidence_count": len(evidence),
-            },
-        )
-        db.commit()
-        db.refresh(report)
         report_id = report.id
         created_at = report.created_at.isoformat() if report.created_at else None
 

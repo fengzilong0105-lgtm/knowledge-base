@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -45,6 +46,14 @@ def extract_assistant_text(message: dict[str, Any] | Any) -> str:
     return ""
 
 
+def extract_stream_delta(message: dict[str, Any] | Any) -> str:
+    """Return only user-visible assistant content; never chain-of-thought fields."""
+    if isinstance(message, dict):
+        return str(message.get("content") or "")
+    content = getattr(message, "content", None)
+    return str(content) if content else ""
+
+
 class LLMError(RuntimeError):
     pass
 
@@ -80,6 +89,29 @@ class LLMService:
             return self._chat_openai(
                 messages, json_mode=json_mode, temperature=temp, max_tokens=tokens
             )
+        raise LLMError(f"Unsupported LLM provider: {self.config.provider}")
+
+    def chat_stream(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        json_mode: bool = False,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> Iterator[str]:
+        temp = temperature if temperature is not None else self.config.temperature
+        tokens = max_tokens if max_tokens is not None else self.config.max_tokens
+
+        if self.provider == "ollama":
+            yield from self._chat_stream_ollama(
+                messages, json_mode=json_mode, temperature=temp, max_tokens=tokens
+            )
+            return
+        if self.provider == "openai":
+            yield from self._chat_stream_openai(
+                messages, json_mode=json_mode, temperature=temp, max_tokens=tokens
+            )
+            return
         raise LLMError(f"Unsupported LLM provider: {self.config.provider}")
 
     def _chat_ollama(
@@ -150,6 +182,109 @@ class LLMService:
         if json_mode and not prefers_plain_json_prompt(self.model):
             payload["format"] = "json"
         return payload
+
+    def _chat_stream_ollama(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        json_mode: bool,
+        temperature: float,
+        max_tokens: int,
+    ) -> Iterator[str]:
+        payload = self._build_ollama_payload(messages, json_mode, temperature, max_tokens)
+        payload["stream"] = True
+        if not json_mode:
+            payload["think"] = False
+        url = f"{normalize_ollama_base_url(self.config.ollama_base_url)}/api/chat"
+
+        try:
+            with httpx.Client(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
+                with client.stream("POST", url, json=payload) as response:
+                    if response.status_code >= 400:
+                        response.read()
+                        detail = self._format_ollama_http_error(response)
+                        raise LLMError(
+                            f"Ollama 调用失败: {detail}。"
+                            "请确认 Ollama 已启动、模型已下载（ollama list），"
+                            "并在「系统设置」中测试连接后重试。"
+                        )
+                    emitted = False
+                    for line in response.iter_lines():
+                        if not line:
+                            continue
+                        try:
+                            data = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        message = data.get("message") or {}
+                        content = extract_stream_delta(message)
+                        if content:
+                            emitted = True
+                            yield content
+                        if data.get("done"):
+                            break
+        except LLMError:
+            raise
+        except httpx.HTTPError as exc:
+            detail = (
+                self._format_ollama_http_error(exc.response)
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None
+                else str(exc)
+            )
+            raise LLMError(
+                f"Ollama 流式调用失败: {detail}。"
+                "请确认 Ollama 已启动、模型已下载（ollama list），"
+                "并在「系统设置」中测试连接后重试。"
+            ) from exc
+
+        if not emitted:
+            raise LLMError("Ollama returned empty stream")
+
+    def _chat_stream_openai(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        json_mode: bool,
+        temperature: float,
+        max_tokens: int,
+    ) -> Iterator[str]:
+        if not self.config.openai_api_key:
+            raise LLMError("OpenAI API Key 未配置")
+
+        from openai import OpenAI
+
+        client_kwargs: dict[str, Any] = {"api_key": self.config.openai_api_key}
+        if self.config.openai_base_url:
+            client_kwargs["base_url"] = self.config.openai_base_url
+
+        client = OpenAI(**client_kwargs)
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        if json_mode and not prefers_plain_json_prompt(self.model):
+            kwargs["response_format"] = {"type": "json_object"}
+
+        try:
+            stream = client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            raise LLMError(f"OpenAI stream request failed: {exc}") from exc
+
+        emitted = False
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            content = extract_stream_delta(delta)
+            if content:
+                emitted = True
+                yield content
+
+        if not emitted:
+            raise LLMError("OpenAI returned empty stream")
 
     @staticmethod
     def _format_ollama_http_error(response: httpx.Response) -> str:

@@ -9,9 +9,12 @@ import {
   Alert,
   Button,
   Card,
+  Col,
   Empty,
   Input,
+  List,
   Popconfirm,
+  Row,
   Space,
   Switch,
   Table,
@@ -21,16 +24,23 @@ import {
 } from "antd";
 import { useCallback, useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
+import ReactMarkdown from "react-markdown";
 import {
   deleteAdviceReport,
   fetchAdviceReports,
-  generateAdvice,
+  generateAdviceStream,
+  type AdviceEvidenceItem,
   type AdviceReportListItem,
 } from "../api/client";
 import { useAbortableTask } from "../hooks/useAbortableTask";
 import { formatDateTime } from "../utils/format";
 
 const { Title, Text, Paragraph } = Typography;
+
+const PHASE_LABELS: Record<string, string> = {
+  retrieving: "正在检索证据…",
+  generating: "正在生成报告…",
+};
 
 export default function ReportsPage() {
   const location = useLocation();
@@ -42,6 +52,10 @@ export default function ReportsPage() {
   const [loading, setLoading] = useState(false);
   const [reports, setReports] = useState<AdviceReportListItem[]>([]);
   const [total, setTotal] = useState(0);
+  const [streamPhase, setStreamPhase] = useState<string | null>(null);
+  const [streamEvidence, setStreamEvidence] = useState<AdviceEvidenceItem[]>([]);
+  const [streamRerankApplied, setStreamRerankApplied] = useState(false);
+  const [streamContent, setStreamContent] = useState("");
 
   const loadReports = useCallback(async () => {
     setLoading(true);
@@ -60,34 +74,53 @@ export default function ReportsPage() {
     void loadReports();
   }, [loadReports]);
 
+  const resetStreamState = () => {
+    setStreamPhase(null);
+    setStreamEvidence([]);
+    setStreamRerankApplied(false);
+    setStreamContent("");
+  };
+
   const handleGenerate = async () => {
     const trimmed = query.trim();
     if (!trimmed) {
       message.warning("请输入问题或需求描述");
       return;
     }
+    resetStreamState();
     try {
       const report = await run((signal) =>
-        generateAdvice(
+        generateAdviceStream(
           {
             query: trimmed,
             use_rerank: useRerank,
             save: true,
+          },
+          {
+            onStatus: (phase) => setStreamPhase(phase),
+            onEvidence: (evidence, rerankApplied) => {
+              setStreamEvidence(evidence);
+              setStreamRerankApplied(rerankApplied);
+            },
+            onDelta: (content) => setStreamContent((prev) => prev + content),
           },
           signal,
         ),
       );
       if (!report) {
         message.info("已停止生成");
+        resetStreamState();
         return;
       }
       message.success("建议报告已生成");
+      resetStreamState();
       if (report.id) {
         navigate(`/reports/${report.id}`);
       } else {
         void loadReports();
       }
     } catch (err) {
+      resetStreamState();
       message.error(err instanceof Error ? err.message : "生成失败，请检查 LLM 服务");
     }
   };
@@ -163,6 +196,8 @@ export default function ReportsPage() {
     },
   ];
 
+  const showStreamPreview = generating && (streamPhase || streamEvidence.length > 0 || streamContent);
+
   return (
     <Space direction="vertical" size="large" style={{ width: "100%" }}>
       <Space style={{ width: "100%", justifyContent: "space-between" }}>
@@ -186,7 +221,7 @@ export default function ReportsPage() {
       >
         <Space direction="vertical" size="middle" style={{ width: "100%" }}>
           <Paragraph type="secondary" style={{ marginBottom: 0 }}>
-            系统会先检索知识库证据，再经重排后交给 LLM 生成带引用的结构化建议（结论、依据、行动项、风险）。
+            系统会先检索知识库证据，再经重排后交给 LLM 流式生成带引用的 Markdown 建议报告。
           </Paragraph>
           <Input.TextArea
             rows={4}
@@ -218,12 +253,73 @@ export default function ReportsPage() {
             <Alert
               type="info"
               showIcon
-              message="正在生成建议报告…"
-              description="包含检索、重排和 LLM 推理，可能需要数分钟。可随时点击「停止生成」取消本次请求（服务端可能仍在处理，但页面不再等待）。"
+              message={streamPhase ? PHASE_LABELS[streamPhase] ?? "正在生成建议报告…" : "正在连接…"}
+              description="报告将以流式方式逐字展示。可随时点击「停止生成」取消本次请求。"
             />
           )}
         </Space>
       </Card>
+
+      {showStreamPreview && (
+        <Row gutter={[16, 16]}>
+          <Col xs={24} lg={16}>
+            <Card
+              title="报告预览（生成中）"
+              bordered={false}
+              style={cardStyle}
+              extra={
+                streamRerankApplied ? <Tag color="blue">Rerank</Tag> : null
+              }
+            >
+              {streamContent ? (
+                <div className="markdown-body">
+                  <ReactMarkdown>{streamContent}</ReactMarkdown>
+                </div>
+              ) : (
+                <Text type="secondary">
+                  {streamPhase === "generating" ? "等待模型输出…" : "检索完成后将开始生成报告…"}
+                </Text>
+              )}
+            </Card>
+          </Col>
+          <Col xs={24} lg={8}>
+            <Card
+              title={`检索证据 (${streamEvidence.length})`}
+              bordered={false}
+              style={cardStyle}
+            >
+              {streamEvidence.length ? (
+                <List
+                  size="small"
+                  dataSource={streamEvidence}
+                  renderItem={(item) => (
+                    <List.Item>
+                      <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                        <Space wrap>
+                          <Tag color="cyan">E{item.citation_index}</Tag>
+                          <Tag>{item.source_type}</Tag>
+                          <Text type="secondary">{item.score.toFixed(4)}</Text>
+                        </Space>
+                        <Text strong style={{ color: "#e2e8f0" }}>
+                          {item.title}
+                        </Text>
+                        <Paragraph
+                          ellipsis={{ rows: 3 }}
+                          style={{ marginBottom: 0, color: "#cbd5e1", whiteSpace: "pre-wrap" }}
+                        >
+                          {item.content}
+                        </Paragraph>
+                      </Space>
+                    </List.Item>
+                  )}
+                />
+              ) : (
+                <Text type="secondary">正在检索…</Text>
+              )}
+            </Card>
+          </Col>
+        </Row>
+      )}
 
       <Card title={`历史报告 (${total})`} bordered={false} style={cardStyle}>
         {reports.length ? (

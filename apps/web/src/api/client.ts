@@ -548,6 +548,129 @@ export function generateAdvice(
   });
 }
 
+export interface AdviceStreamCallbacks {
+  onStatus?: (phase: string) => void;
+  onEvidence?: (evidence: AdviceEvidenceItem[], rerankApplied: boolean) => void;
+  onDelta?: (content: string) => void;
+  onDone?: (report: AdviceReport) => void;
+  onError?: (message: string) => void;
+}
+
+function parseSseBlock(block: string): { event: string; data: string } | null {
+  let event = "message";
+  const dataLines: string[] = [];
+  for (const line of block.split("\n")) {
+    if (line.startsWith("event:")) {
+      event = line.slice(6).trim();
+    } else if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trim());
+    }
+  }
+  if (!dataLines.length) {
+    return null;
+  }
+  return { event, data: dataLines.join("\n") };
+}
+
+export async function generateAdviceStream(
+  data: {
+    query: string;
+    source_id?: number;
+    evidence_limit?: number;
+    use_rerank?: boolean;
+    use_hybrid?: boolean;
+    use_dedup?: boolean;
+    save?: boolean;
+  },
+  callbacks: AdviceStreamCallbacks,
+  signal?: AbortSignal,
+): Promise<AdviceReport | null> {
+  let response: Response;
+  try {
+    response = await authFetch("/advice/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+      signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new RequestAbortedError();
+    }
+    throw err;
+  }
+
+  if (!response.ok) {
+    const text = await response.text();
+    throw new ApiError(parseApiErrorBody(text, response.status), response.status);
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new ApiError("流式响应不可用", 502);
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finalReport: AdviceReport | null = null;
+
+  const dispatch = (event: string, rawData: string) => {
+    const parsed = JSON.parse(rawData) as Record<string, unknown>;
+    switch (event) {
+      case "status":
+        callbacks.onStatus?.(String(parsed.phase ?? ""));
+        break;
+      case "evidence":
+        callbacks.onEvidence?.(
+          (parsed.evidence as AdviceEvidenceItem[]) ?? [],
+          Boolean(parsed.rerank_applied),
+        );
+        break;
+      case "delta":
+        callbacks.onDelta?.(String(parsed.content ?? ""));
+        break;
+      case "done":
+        finalReport = parsed as unknown as AdviceReport;
+        callbacks.onDone?.(finalReport);
+        break;
+      case "error":
+        callbacks.onError?.(String(parsed.message ?? "生成失败"));
+        throw new ApiError(String(parsed.message ?? "生成失败"), 502);
+      default:
+        break;
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() ?? "";
+      for (const part of parts) {
+        const block = parseSseBlock(part);
+        if (block) {
+          dispatch(block.event, block.data);
+        }
+      }
+    }
+    const tail = parseSseBlock(buffer);
+    if (tail) {
+      dispatch(tail.event, tail.data);
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new RequestAbortedError();
+    }
+    throw err;
+  }
+
+  return finalReport;
+}
+
 export function fetchAdviceReports(skip = 0, limit = 50): Promise<PaginatedAdviceReports> {
   return request<PaginatedAdviceReports>(`/advice?skip=${skip}&limit=${limit}`);
 }

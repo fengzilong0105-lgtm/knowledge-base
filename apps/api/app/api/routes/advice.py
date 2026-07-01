@@ -1,6 +1,7 @@
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Response
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
@@ -9,6 +10,22 @@ from app.services import advice as advice_service
 from app.services.policy import AccessContext, get_access_context
 
 router = APIRouter(prefix="/advice", tags=["advice"])
+
+
+@router.post("/stream")
+def generate_advice_stream(
+    payload: AdviceGenerateRequest,
+    ctx: AccessContext = Depends(get_access_context),
+) -> StreamingResponse:
+    return StreamingResponse(
+        advice_service.iter_advice_stream(ctx, payload),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post("", response_model=AdviceReportResponse)
