@@ -9,7 +9,7 @@
 | 多源导入 | 文件、网页 URL、本地代码目录、Git 仓库、图片（OCR + 视觉描述） |
 | 文档解析 | Markdown / TXT / HTML / JSON / YAML / CSV；PDF / Office（Docling）；代码（Tree-sitter 按函数/类切片） |
 | 向量检索 | BGE Embedding + Qdrant；混合检索（向量 + 关键词 RRF）；Rerank；去重聚合；元数据过滤 |
-| 建议报告 | 检索证据 → LLM 生成结构化建议（结论、依据、行动项、风险、证据引用）→ 保存 / 导出 Markdown |
+| 建议报告 | 检索证据 → LLM 流式生成 Markdown 建议（SSE）→ 结构化解析落库 → 导出；同步接口 `POST /advice` 仍可用 |
 | 多模态 | 图片 OCR（Tesseract / PaddleOCR）与视觉描述（Ollama / OpenAI 多模态） |
 | 权限管理 | JWT 登录；Workspace / Project RBAC；审计日志；开发模式可绕过鉴权 |
 | 并行导入 | 多 Worker 并行消费；同源 Redis 锁防重复导入 |
@@ -54,10 +54,17 @@
 **检索与建议流程**
 
 ```text
-用户提问
-  → API 问题向量化 → Qdrant 相似检索 + 关键词混合 → Rerank → 去重聚合
-  → （可选）LLM 基于证据生成结构化建议报告
-  → 返回检索结果 / 保存报告
+知识检索（/search）
+  用户提问
+    → API 问题向量化 → Qdrant 相似检索 + 关键词混合 → Rerank → 去重聚合
+    → 返回相关片段列表（不调用 LLM）
+
+建议报告（/reports，Web 默认走 POST /advice/stream）
+  用户提问
+    → API 检索并重排证据（SSE event: evidence）
+    → LLM 流式输出中文 Markdown 报告（SSE event: delta）
+    → 解析结构化字段并保存（SSE event: done，含 report_id）
+    → 报告详情页预览 / 导出 Markdown
 ```
 
 ### 服务职责
@@ -195,10 +202,24 @@ knowledge-base/
 | 知识源管理 | CRUD；文件 / 图片上传；登记 URL、Git 仓库、代码目录 |
 | 导入任务 | 创建任务并入队 Redis；查询进度 |
 | 知识检索 | `POST /search` — 向量检索、混合关键词、Rerank、去重聚合 |
-| 建议报告 | `POST /advice` — 检索证据 → LLM 生成 → 保存 / 导出 Markdown |
+| 建议报告 | `POST /advice/stream`（SSE，Web 默认）— 检索证据 → 流式 Markdown → 落库；`POST /advice` — 同步一次性返回 |
 | 运行时配置 | LLM、OCR / 视觉模型配置（`data/runtime-config.json`） |
 | 媒体预览 | `GET /media` — 返回已上传图片等资源 |
 | 审计日志 | 关键操作记录与查询 |
+
+**建议报告 SSE（`POST /advice/stream`）**
+
+Web 管理端生成报告时默认使用该接口，响应类型为 `text/event-stream`：
+
+| 事件 | 含义 |
+| --- | --- |
+| `status` | 阶段提示（`retrieving` / `generating`） |
+| `evidence` | 检索到的证据列表（含 Rerank 标记） |
+| `delta` | LLM 输出的 Markdown 片段（逐字推送） |
+| `done` | 完整报告 JSON（含 `report_id`、结构化字段） |
+| `error` | 错误信息 |
+
+流式输出仅推送正文 `content`，会自动过滤推理模型的 thinking 字段，并从 `# 知识库建议报告` 起截断正文，避免英文思考过程出现在报告中。
 
 **API 进程内懒加载的模型**：Embedding、Rerank，并通过 Ollama / OpenAI 调用 LLM。与 Worker 相互独立，各自占一份内存。
 
@@ -227,9 +248,9 @@ React 管理端，提供完整的知识库操作界面。
 | 概览 | `/` | Dashboard、依赖状态 |
 | 知识源 | `/sources` | 登记来源、文件/图片上传 |
 | 任务 | `/tasks` | 导入任务列表与进度 |
-| 检索 | `/search` | 知识检索、过滤、策略开关 |
-| 报告 | `/reports` | 建议报告生成与列表 |
-| 报告详情 | `/reports/:id` | 详情、证据侧栏、Markdown 预览 |
+| 检索 | `/search` | 知识检索、过滤、策略开关（仅返回片段，不生成报告） |
+| 报告 | `/reports` | 建议报告流式生成（证据侧栏 + Markdown 预览）、历史列表 |
+| 报告详情 | `/reports/:id` | 详情、证据侧栏、Markdown 预览、导出 |
 | 项目成员 | `/projects/:id/members` | 成员增删 |
 | 审计日志 | `/audit-logs` | 操作审计（Workspace admin） |
 | 系统设置 | `/settings` | LLM、OCR/视觉配置 |
@@ -521,7 +542,8 @@ packages/shared/kb_shared/config.py 默认值
 | POST | `/search` | 知识检索（支持 filters、混合、去重、Rerank） |
 | GET | `/search/options` | 检索过滤选项 |
 | POST | `/search/eval` | 检索评测 |
-| POST | `/advice` | 生成建议报告 |
+| POST | `/advice/stream` | 流式生成建议报告（SSE：`status` → `evidence` → `delta` → `done`） |
+| POST | `/advice` | 同步生成建议报告（一次性 JSON 响应） |
 | GET | `/advice` | 历史报告列表 |
 | GET | `/advice/{id}` | 报告详情 |
 | GET | `/advice/{id}/export` | 导出 Markdown |
