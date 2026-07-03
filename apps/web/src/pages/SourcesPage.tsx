@@ -15,6 +15,7 @@ import {
   message,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
+import type { UploadFile } from "antd/es/upload";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   createSource,
@@ -32,6 +33,36 @@ import { formatDateTime, formatFileSize } from "../utils/format";
 
 const { Title } = Typography;
 
+function titleFromFilename(filename: string): string {
+  const base = filename.replace(/\\/g, "/").split("/").pop() ?? filename;
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(0, dot) : base;
+}
+
+async function uploadFilesSequentially(
+  fileList: UploadFile[],
+  buildFormData: (file: File, title: string) => FormData,
+  upload: (form: FormData) => Promise<unknown>,
+): Promise<{ succeeded: number; failed: string[] }> {
+  const failed: string[] = [];
+  let succeeded = 0;
+  for (const item of fileList) {
+    const file = item.originFileObj;
+    if (!file) {
+      failed.push(item.name || "未知文件");
+      continue;
+    }
+    const title = titleFromFilename(item.name || file.name);
+    try {
+      await upload(buildFormData(file, title));
+      succeeded += 1;
+    } catch (err) {
+      failed.push(`${item.name}: ${err instanceof Error ? err.message : "上传失败"}`);
+    }
+  }
+  return { succeeded, failed };
+}
+
 const SOURCE_TYPES = [
   { value: "file", label: "文件" },
   { value: "url", label: "网页链接" },
@@ -47,6 +78,8 @@ export default function SourcesPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [imageUploadOpen, setImageUploadOpen] = useState(false);
+  const [uploadSubmitting, setUploadSubmitting] = useState(false);
+  const [imageUploadSubmitting, setImageUploadSubmitting] = useState(false);
   const [form] = Form.useForm();
   const [uploadForm] = Form.useForm();
   const [imageUploadForm] = Form.useForm();
@@ -107,30 +140,86 @@ export default function SourcesPage() {
 
   const handleUpload = async () => {
     const values = await uploadForm.validateFields();
-    const formData = new FormData();
-    formData.append("title", values.title);
-    if (values.description) formData.append("description", values.description);
-    if (values.project_id != null) formData.append("project_id", String(values.project_id));
-    formData.append("file", values.file.file);
-    await uploadSource(formData);
-    message.success("文件已上传并登记");
-    setUploadOpen(false);
-    uploadForm.resetFields();
-    void load();
+    const fileList = (values.fileList ?? []) as UploadFile[];
+    if (fileList.length === 0) {
+      message.error("请至少选择一个文件");
+      return;
+    }
+
+    setUploadSubmitting(true);
+    try {
+      const { succeeded, failed } = await uploadFilesSequentially(
+        fileList,
+        (file, defaultTitle) => {
+          const formData = new FormData();
+          formData.append("title", fileList.length === 1 ? values.title || defaultTitle : defaultTitle);
+          if (values.description) formData.append("description", values.description);
+          if (values.project_id != null) formData.append("project_id", String(values.project_id));
+          formData.append("file", file);
+          return formData;
+        },
+        uploadSource,
+      );
+
+      if (succeeded > 0) {
+        message.success(
+          succeeded === 1 ? "文件已上传并登记" : `已成功上传 ${succeeded} 个文件`,
+        );
+      }
+      if (failed.length > 0) {
+        message.error(`有 ${failed.length} 个文件上传失败：${failed.join("；")}`);
+      }
+      if (succeeded > 0) {
+        setUploadOpen(false);
+        uploadForm.resetFields();
+        void load();
+      }
+    } finally {
+      setUploadSubmitting(false);
+    }
   };
 
   const handleImageUpload = async () => {
     const values = await imageUploadForm.validateFields();
-    const formData = new FormData();
-    formData.append("title", values.title);
-    if (values.description) formData.append("description", values.description);
-    if (values.project_id != null) formData.append("project_id", String(values.project_id));
-    formData.append("file", values.file.file);
-    await uploadImageSource(formData);
-    message.success("图片已上传并登记，请点击「导入」开始 OCR 与视觉描述");
-    setImageUploadOpen(false);
-    imageUploadForm.resetFields();
-    void load();
+    const fileList = (values.fileList ?? []) as UploadFile[];
+    if (fileList.length === 0) {
+      message.error("请至少选择一张图片");
+      return;
+    }
+
+    setImageUploadSubmitting(true);
+    try {
+      const { succeeded, failed } = await uploadFilesSequentially(
+        fileList,
+        (file, defaultTitle) => {
+          const formData = new FormData();
+          formData.append("title", fileList.length === 1 ? values.title || defaultTitle : defaultTitle);
+          if (values.description) formData.append("description", values.description);
+          if (values.project_id != null) formData.append("project_id", String(values.project_id));
+          formData.append("file", file);
+          return formData;
+        },
+        uploadImageSource,
+      );
+
+      if (succeeded > 0) {
+        message.success(
+          succeeded === 1
+            ? "图片已上传并登记，请点击「导入」开始 OCR 与视觉描述"
+            : `已成功上传 ${succeeded} 张图片，请在列表中分别点击「导入」`,
+        );
+      }
+      if (failed.length > 0) {
+        message.error(`有 ${failed.length} 张图片上传失败：${failed.join("；")}`);
+      }
+      if (succeeded > 0) {
+        setImageUploadOpen(false);
+        imageUploadForm.resetFields();
+        void load();
+      }
+    } finally {
+      setImageUploadSubmitting(false);
+    }
   };
 
   const columns: ColumnsType<KnowledgeSource> = [
@@ -267,26 +356,49 @@ export default function SourcesPage() {
         </Form>
       </Modal>
 
-      <Modal title="上传文件" open={uploadOpen} onOk={() => void handleUpload()} onCancel={() => setUploadOpen(false)}>
+      <Modal
+        title="上传文件"
+        open={uploadOpen}
+        confirmLoading={uploadSubmitting}
+        onOk={() => void handleUpload()}
+        onCancel={() => setUploadOpen(false)}
+      >
         <Form form={uploadForm} layout="vertical">
-          <Form.Item name="title" label="标题" rules={[{ required: true }]}>
-            <Input />
+          <Form.Item noStyle shouldUpdate={(prev, cur) => prev.fileList?.length !== cur.fileList?.length}>
+            {({ getFieldValue }) => {
+              const count = (getFieldValue("fileList") as UploadFile[] | undefined)?.length ?? 0;
+              return (
+                <Form.Item
+                  name="title"
+                  label="标题"
+                  rules={[{ required: count <= 1, message: "请填写标题" }]}
+                  extra={count > 1 ? "已选多个文件时，将分别使用各文件名作为标题" : undefined}
+                >
+                  <Input disabled={count > 1} placeholder={count > 1 ? "多文件上传时自动使用文件名" : undefined} />
+                </Form.Item>
+              );
+            }}
           </Form.Item>
-          <Form.Item name="description" label="描述">
+          <Form.Item name="description" label="描述" extra="批量上传时，描述将应用于全部文件">
             <Input.TextArea rows={2} />
           </Form.Item>
           <Form.Item name="project_id" label="所属项目" rules={[{ required: true }]}>
             <Select options={projectOptions} disabled={projectOptions.length === 0} />
           </Form.Item>
-          <Form.Item name="file" label="文件" rules={[{ required: true }]} valuePropName="file"
-            extra="支持 Markdown、TXT、HTML、JSON、YAML、CSV、PDF、Word、PPT、Excel"
+          <Form.Item
+            name="fileList"
+            label="文件"
+            rules={[{ required: true, type: "array", min: 1, message: "请至少选择一个文件" }]}
+            valuePropName="fileList"
+            getValueFromEvent={(e) => e?.fileList}
+            extra="支持批量选择。格式：Markdown、TXT、HTML、JSON、YAML、CSV、PDF、Word、PPT、Excel"
           >
             <Upload
               beforeUpload={() => false}
-              maxCount={1}
+              multiple
               accept=".md,.txt,.html,.htm,.json,.yaml,.yml,.csv,.pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx"
             >
-              <Button icon={<UploadOutlined />}>选择文件</Button>
+              <Button icon={<UploadOutlined />}>选择文件（可多选）</Button>
             </Upload>
           </Form.Item>
         </Form>
@@ -295,28 +407,46 @@ export default function SourcesPage() {
       <Modal
         title="上传图片"
         open={imageUploadOpen}
+        confirmLoading={imageUploadSubmitting}
         onOk={() => void handleImageUpload()}
         onCancel={() => setImageUploadOpen(false)}
       >
         <Form form={imageUploadForm} layout="vertical">
-          <Form.Item name="title" label="标题" rules={[{ required: true }]}>
-            <Input />
+          <Form.Item noStyle shouldUpdate={(prev, cur) => prev.fileList?.length !== cur.fileList?.length}>
+            {({ getFieldValue }) => {
+              const count = (getFieldValue("fileList") as UploadFile[] | undefined)?.length ?? 0;
+              return (
+                <Form.Item
+                  name="title"
+                  label="标题"
+                  rules={[{ required: count <= 1, message: "请填写标题" }]}
+                  extra={count > 1 ? "已选多张图片时，将分别使用各文件名作为标题" : undefined}
+                >
+                  <Input disabled={count > 1} placeholder={count > 1 ? "多图上传时自动使用文件名" : undefined} />
+                </Form.Item>
+              );
+            }}
           </Form.Item>
-          <Form.Item name="description" label="描述">
+          <Form.Item name="description" label="描述" extra="批量上传时，描述将应用于全部图片">
             <Input.TextArea rows={2} />
           </Form.Item>
           <Form.Item name="project_id" label="所属项目" rules={[{ required: true }]}>
             <Select options={projectOptions} disabled={projectOptions.length === 0} />
           </Form.Item>
           <Form.Item
-            name="file"
+            name="fileList"
             label="图片"
-            rules={[{ required: true }]}
-            valuePropName="file"
-            extra="支持 PNG / JPG / WebP / GIF / BMP / TIFF。导入时将执行 OCR 与视觉描述。"
+            rules={[{ required: true, type: "array", min: 1, message: "请至少选择一张图片" }]}
+            valuePropName="fileList"
+            getValueFromEvent={(e) => e?.fileList}
+            extra="支持批量选择。格式：PNG / JPG / WebP / GIF / BMP / TIFF。导入时将执行 OCR 与视觉描述。"
           >
-            <Upload beforeUpload={() => false} maxCount={1} accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff">
-              <Button icon={<PictureOutlined />}>选择图片</Button>
+            <Upload
+              beforeUpload={() => false}
+              multiple
+              accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff"
+            >
+              <Button icon={<PictureOutlined />}>选择图片（可多选）</Button>
             </Upload>
           </Form.Item>
         </Form>
